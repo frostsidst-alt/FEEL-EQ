@@ -1,0 +1,58 @@
+name: Build FEEL Audio Unit
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Source/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/build-macos.yml"
+      - "scripts/**"
+permissions:
+  contents: read
+jobs:
+  macos-au:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout FEEL
+        uses: actions/checkout@v4
+      - name: Build universal Audio Unit and run DSP tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --config Release --target FEEL_AU feel_dsp_test --parallel 3
+          ctest --test-dir build -C Release --output-on-failure
+      - name: Prepare and inspect the plug-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          component="$(find build -type d -name FEEL.component -print -quit)"
+          test -d "$component"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$component/Contents/Info.plist")"
+          lipo -archs "$component/Contents/MacOS/$executable" | tee /tmp/feel-archs.txt
+          grep -q arm64 /tmp/feel-archs.txt
+          grep -q x86_64 /tmp/feel-archs.txt
+          codesign --force --deep --sign - "$component"
+          codesign --verify --deep --strict --verbose=2 "$component"
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          ditto "$component" "$HOME/Library/Audio/Plug-Ins/Components/FEEL.component"
+          mkdir -p delivery
+          ditto "$component" delivery/FEEL.component
+          cp scripts/INSTALL-MAC.txt delivery/INSTALL-MAC.txt
+          cp LICENSE delivery/LICENSE
+          printf "FEEL corresponding source: https://github.com/%s/tree/%s\nJUCE 8.0.10 source: https://github.com/juce-framework/JUCE/tree/8.0.10\nLicensed under AGPL-3.0-only.\n" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > delivery/SOURCE.txt
+      - name: Validate Apple Audio Unit
+        shell: bash
+        run: |
+          set -euo pipefail
+          auval -v aufx FeE1 Flee | tee delivery/AU-validation.txt
+          grep -q 'AU VALIDATION SUCCEEDED' delivery/AU-validation.txt
+      - name: Package FEEL
+        run: ditto -c -k --sequesterRsrc delivery FEEL-AU-macOS.zip
+      - name: Upload validated build
+        uses: actions/upload-artifact@v4
+        with:
+          name: FEEL-AU-macOS
+          path: FEEL-AU-macOS.zip
+          retention-days: 7
+          if-no-files-found: error
